@@ -13,7 +13,7 @@ export class BridgeClient {
 
   private initServer() {
     try {
-      this.wss = new WebSocketServer({ port: BRIDGE_PORT });
+      this.wss = new WebSocketServer({ host: "127.0.0.1", port: BRIDGE_PORT });
 
       this.wss.on("connection", (ws: WebSocket) => {
         this.activeSocket = ws;
