@@ -23,6 +23,8 @@ const BRIDGE_URL = "ws://127.0.0.1:49152";
 let ws: WebSocket | null = null;
 let reconnectTimer: any = null;
 let isStopping = false;
+// discord-proxy: channels whose new messages are pushed to the bridge server as events.
+let subscribed = new Set<string>();
 
 function connectBridge(onAction: (req: any) => Promise<any>) {
     if (isStopping) return;
@@ -34,13 +36,18 @@ function connectBridge(onAction: (req: any) => Promise<any>) {
             console.log("[MCPBridge] Connected to MCP Server WebSocket.");
             ws?.send(JSON.stringify({
                 type: "handshake",
-                user: UserStore.getCurrentUser()?.username
+                user: UserStore.getCurrentUser()?.username,
+                features: ["message_events"]
             }));
         };
 
         ws.onmessage = async (event) => {
             try {
                 const req = JSON.parse(event.data as string);
+                if (req?.type === "subscribe" && Array.isArray(req.channel_ids)) {
+                    subscribed = new Set(req.channel_ids.map(String));
+                    return;
+                }
                 if (!req || !req.id || !req.action) return;
 
                 const result = await onAction(req);
@@ -55,6 +62,7 @@ function connectBridge(onAction: (req: any) => Promise<any>) {
 
         ws.onclose = () => {
             ws = null;
+            subscribed = new Set();
             if (!isStopping) {
                 clearTimeout(reconnectTimer);
                 reconnectTimer = setTimeout(() => connectBridge(onAction), 3000);
@@ -76,6 +84,30 @@ export default definePlugin({
     name: "MCPBridge",
     description: "Exposes a local bridge connection to the Discord MCP Server.",
     authors: [Devs.Ven],
+
+    flux: {
+        // discord-proxy: push new messages in subscribed channels, so the server needn't poll the cache.
+        MESSAGE_CREATE({ message, optimistic }: { message: any; optimistic: boolean; }) {
+            if (optimistic || !message || !subscribed.has(message.channel_id)) return;
+            if (!ws || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(JSON.stringify({
+                type: "event",
+                event: "message_create",
+                data: {
+                    id: message.id,
+                    channel_id: message.channel_id,
+                    author: { id: message.author?.id, username: message.author?.username, bot: message.author?.bot },
+                    content: message.content,
+                    timestamp: message.timestamp,
+                    attachments: (message.attachments ?? []).map((a: any) => a.url),
+                    reply_to: message.message_reference?.message_id ?? null,
+                    referenced: message.referenced_message
+                        ? { id: message.referenced_message.id, author: message.referenced_message.author?.username, content: message.referenced_message.content }
+                        : null
+                }
+            }));
+        }
+    },
 
     start() {
         isStopping = false;
@@ -398,7 +430,8 @@ export default definePlugin({
                         },
                         content: m.content,
                         timestamp: m.timestamp,
-                        attachments: m.attachments?.map((a: any) => a.url)
+                        attachments: m.attachments?.map((a: any) => a.url),
+                        reply_to: m.messageReference?.message_id ?? null
                     }));
                     return { success: true, data: sliced };
                 }
