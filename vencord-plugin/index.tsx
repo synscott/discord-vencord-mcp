@@ -3,6 +3,7 @@ import definePlugin from "@utils/types";
 import { findByPropsLazy } from "@webpack";
 import {
     ChannelStore,
+    GuildChannelStore,
     GuildRoleStore,
     GuildStore,
     MessageActions,
@@ -199,8 +200,10 @@ export default definePlugin({
                 case "list_guild_channels": {
                     const gid = params.guild_id || activeGuildId;
                     if (!gid) return { success: false, error: "Guild ID required." };
-                    const channels = ChannelStore.getChannels(gid);
-                    const channelList = (channels?.SELECTABLE || []).map((entry: any) => ({
+                    // GuildChannelStore groups a guild's channels: text (SELECTABLE), voice (VOCAL), categories (4).
+                    const channels: any = GuildChannelStore.getChannels(gid);
+                    const entries = [...(channels?.[4] || []), ...(channels?.SELECTABLE || []), ...(channels?.VOCAL || [])];
+                    const channelList = entries.filter((entry: any) => entry.channel?.id).map((entry: any) => ({
                         id: entry.channel?.id,
                         name: entry.channel?.name,
                         type: entry.channel?.type,
@@ -259,8 +262,7 @@ export default definePlugin({
                 case "list_roles": {
                     const gid = params.guild_id || activeGuildId;
                     if (!gid) return { success: false, error: "guild_id required." };
-                    const roles = GuildRoleStore.getRoles(gid);
-                    return { success: true, data: Object.values(roles || {}) };
+                    return { success: true, data: GuildRoleStore.getSortedRoles(gid) };
                 }
 
                 case "create_role": {
