@@ -1,5 +1,4 @@
 import { Devs } from "@utils/constants";
-import { sendMessage } from "@utils/discord";
 import definePlugin from "@utils/types";
 import { findByPropsLazy } from "@webpack";
 import {
@@ -19,6 +18,32 @@ const Reactions = findByPropsLazy("addReaction", "removeReaction");
 const PrivateChannelActions = findByPropsLazy("openPrivateChannel");
 
 const BRIDGE_URL = "ws://127.0.0.1:49152";
+
+// discord-proxy: Discord caches a channel's messages only once it is opened, and
+// sendMessage(..., waitForChannelReady = true) waits for that forever. Reads fall back to the
+// REST API and sends go through it, so neither depends on what the UI has open.
+async function fetchMessages(channelId: string, query: Record<string, any>): Promise<any[]> {
+    const res = await RestAPI.get({ url: `/channels/${channelId}/messages`, query });
+    return Array.isArray(res?.body) ? res.body : [];
+}
+
+function toBridgeMessage(m: any) {
+    return {
+        id: m.id,
+        author: { id: m.author?.id, username: m.author?.username, bot: m.author?.bot },
+        content: m.content,
+        timestamp: m.timestamp,
+        attachments: m.attachments?.map((a: any) => a.url),
+        reply_to: m.messageReference?.message_id ?? m.message_reference?.message_id ?? null
+    };
+}
+
+async function postMessage(channelId: string, content: string, replyTo?: string) {
+    const body: Record<string, any> = { content, nonce: String((BigInt(Date.now()) - 1420070400000n) << 22n) };
+    if (replyTo) body.message_reference = { channel_id: channelId, message_id: replyTo };
+    const res = await RestAPI.post({ url: `/channels/${channelId}/messages`, body });
+    return res?.body?.id ?? null;
+}
 
 let ws: WebSocket | null = null;
 let reconnectTimer: any = null;
@@ -421,27 +446,23 @@ export default definePlugin({
 
                     const messagesObj = MessageStore.getMessages(channelId);
                     const rawList = messagesObj?.toArray ? messagesObj.toArray() : ((messagesObj as any)?._array || []);
-                    const sliced = rawList.slice(-limit).map((m: any) => ({
-                        id: m.id,
-                        author: {
-                            id: m.author?.id,
-                            username: m.author?.username,
-                            bot: m.author?.bot
-                        },
-                        content: m.content,
-                        timestamp: m.timestamp,
-                        attachments: m.attachments?.map((a: any) => a.url),
-                        reply_to: m.messageReference?.message_id ?? null
-                    }));
-                    return { success: true, data: sliced };
+                    if (rawList.length === 0) {
+                        // REST returns newest first; the cache path returns oldest first.
+                        const fetched = await fetchMessages(channelId, { limit: Math.min(limit, 100) });
+                        return { success: true, data: fetched.reverse().map(toBridgeMessage) };
+                    }
+                    return { success: true, data: rawList.slice(-limit).map(toBridgeMessage) };
                 }
 
                 case "get_message_by_id": {
                     const channelId = params.channel_id || activeChannelId;
                     const messageId = params.message_id;
                     if (!channelId || !messageId) return { success: false, error: "channel_id and message_id required." };
-                    const m = MessageStore.getMessage(channelId, messageId);
-                    return { success: true, data: m };
+                    const cached = MessageStore.getMessage(channelId, messageId);
+                    if (cached) return { success: true, data: cached };
+                    const around = await fetchMessages(channelId, { around: messageId, limit: 1 });
+                    const m = around.find(x => x.id === messageId);
+                    return m ? { success: true, data: m } : { success: false, error: "Message not found." };
                 }
 
                 case "send_message": {
@@ -450,8 +471,8 @@ export default definePlugin({
                     if (!channelId) return { success: false, error: "No channel selected." };
                     if (!content) return { success: false, error: "Message content cannot be empty." };
 
-                    await sendMessage(channelId, { content });
-                    return { success: true, data: { status: "sent", channel_id: channelId } };
+                    const sentId = await postMessage(channelId, content);
+                    return { success: true, data: { status: "sent", channel_id: channelId, message_id: sentId } };
                 }
 
                 case "reply_message": {
@@ -461,12 +482,7 @@ export default definePlugin({
                     if (!channelId || !messageId) return { success: false, error: "channel_id and message_id required." };
                     if (!content) return { success: false, error: "Message content cannot be empty." };
 
-                    await sendMessage(channelId, { content }, true, {
-                        messageReference: {
-                            channel_id: channelId,
-                            message_id: messageId
-                        }
-                    });
+                    await postMessage(channelId, content, messageId);
                     return { success: true, data: { status: "replied", channel_id: channelId, message_id: messageId } };
                 }
 
